@@ -1,151 +1,224 @@
-import streamlit as st
-import pandas as pd
-import math
-from pathlib import Path
+"""Dashboard Streamlit — Analisi in tempo reale dei mercati Polymarket.
 
-# Set the title and favicon that appear in the Browser's tab bar.
+Aggiorna i dati ogni secondo (configurabile) usando il motore di analisi del
+pacchetto `polymarket`. Mostra prezzi/probabilità, variazioni, momentum,
+volatilità, spread e un feed di alert live.
+
+Avvio:
+    streamlit run streamlit_app.py
+"""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime
+
+import pandas as pd
+import streamlit as st
+
+from polymarket import MarketAnalyzer, PolymarketClient, Thresholds
+from polymarket.analyzer import MarketAnalysis
+
 st.set_page_config(
-    page_title='GDP dashboard',
-    page_icon=':earth_americas:', # This is an emoji shortcode. Could be a URL too.
+    page_title="Polymarket — Analisi in tempo reale",
+    page_icon="🎯",
+    layout="wide",
 )
 
-# -----------------------------------------------------------------------------
-# Declare some useful functions.
 
-@st.cache_data
-def get_gdp_data():
-    """Grab GDP data from a CSV file.
+# --------------------------------------------------------------------------- #
+# Stato persistente fra i re-run di Streamlit
+# --------------------------------------------------------------------------- #
+@st.cache_resource
+def get_client() -> PolymarketClient:
+    return PolymarketClient()
 
-    This uses caching to avoid having to read the file every time. If we were
-    reading from an HTTP endpoint instead of a file, it's a good idea to set
-    a maximum age to the cache with the TTL argument: @st.cache_data(ttl='1d')
-    """
 
-    # Instead of a CSV on disk, you could read from an HTTP endpoint here too.
-    DATA_FILENAME = Path(__file__).parent/'data/gdp_data.csv'
-    raw_gdp_df = pd.read_csv(DATA_FILENAME)
+def get_analyzer() -> MarketAnalyzer:
+    if "analyzer" not in st.session_state:
+        st.session_state.analyzer = MarketAnalyzer(thresholds=Thresholds())
+    return st.session_state.analyzer
 
-    MIN_YEAR = 1960
-    MAX_YEAR = 2022
 
-    # The data above has columns like:
-    # - Country Name
-    # - Country Code
-    # - [Stuff I don't care about]
-    # - GDP for 1960
-    # - GDP for 1961
-    # - GDP for 1962
-    # - ...
-    # - GDP for 2022
-    #
-    # ...but I want this instead:
-    # - Country Name
-    # - Country Code
-    # - Year
-    # - GDP
-    #
-    # So let's pivot all those year-columns into two: Year and GDP
-    gdp_df = raw_gdp_df.melt(
-        ['Country Code'],
-        [str(x) for x in range(MIN_YEAR, MAX_YEAR + 1)],
-        'Year',
-        'GDP',
+if "alert_feed" not in st.session_state:
+    st.session_state.alert_feed = []
+if "tick" not in st.session_state:
+    st.session_state.tick = 0
+if "price_series" not in st.session_state:
+    st.session_state.price_series = {}  # market_id -> list[(ts, price)]
+
+
+# --------------------------------------------------------------------------- #
+# Sidebar / configurazione
+# --------------------------------------------------------------------------- #
+st.sidebar.title("⚙️ Configurazione")
+refresh_s = st.sidebar.slider("Intervallo di refresh (secondi)", 1, 30, 1)
+top_n = st.sidebar.slider("Numero di mercati", 3, 50, 12)
+search = st.sidebar.text_input("Filtra per testo (opzionale)", "")
+use_clob = st.sidebar.checkbox("Midpoint live dal CLOB (più lento)", value=False)
+running = st.sidebar.toggle("▶️ Monitoraggio attivo", value=True)
+
+st.sidebar.markdown("### Soglie alert")
+th_move = st.sidebar.number_input("Variazione 1 tick", 0.0, 1.0, 0.02, 0.01)
+th_move60 = st.sidebar.number_input("Variazione 60s", 0.0, 1.0, 0.05, 0.01)
+th_spread = st.sidebar.number_input("Spread ampio", 0.0, 1.0, 0.05, 0.01)
+th_vol = st.sidebar.number_input("Volatilità", 0.0, 1.0, 0.03, 0.01)
+
+analyzer = get_analyzer()
+analyzer.thresholds = Thresholds(
+    price_move_pct=th_move,
+    price_move_60s_pct=th_move60,
+    spread_wide=th_spread,
+    volatility=th_vol,
+)
+
+
+# --------------------------------------------------------------------------- #
+# Recupero + analisi di un tick
+# --------------------------------------------------------------------------- #
+def run_tick() -> list[MarketAnalysis]:
+    client = get_client()
+    try:
+        if search.strip():
+            markets = client.search_markets(search.strip(), limit=top_n)
+        else:
+            markets = client.get_markets(limit=top_n)
+    except RuntimeError as exc:
+        st.error(f"Errore nel recupero dei mercati: {exc}")
+        return []
+
+    now = time.time()
+    results: list[MarketAnalysis] = []
+    for m in markets:
+        if use_clob:
+            client.enrich_with_clob(m)
+        a = analyzer.update(m, now=now)
+        results.append(a)
+        # Serie storica leggera per i grafici.
+        series = st.session_state.price_series.setdefault(m.id, [])
+        if a.price is not None:
+            series.append((now, a.price))
+            del series[:-300]  # tieni gli ultimi 300 punti
+        for al in a.alerts:
+            st.session_state.alert_feed.insert(0, al)
+    del st.session_state.alert_feed[200:]  # limita il feed
+    st.session_state.tick += 1
+    return results
+
+
+# Quando il monitoraggio è attivo eseguiamo un nuovo tick; in pausa mostriamo
+# l'ultimo risultato calcolato (conservato nello stato di sessione).
+if running:
+    results = run_tick()
+    st.session_state.last_results = results
+else:
+    results = st.session_state.get("last_results", [])
+
+
+# --------------------------------------------------------------------------- #
+# Intestazione + KPI
+# --------------------------------------------------------------------------- #
+st.title("🎯 Polymarket — Analisi in tempo reale")
+status = "🟢 ATTIVO" if running else "⏸️ IN PAUSA"
+st.caption(
+    f"{status} · tick #{st.session_state.tick} · "
+    f"aggiornato {datetime.now().strftime('%H:%M:%S')} · "
+    f"refresh ogni {refresh_s}s"
+)
+
+if results:
+    movers = [r for r in results if r.price_change_60s is not None]
+    top_mover = max(movers, key=lambda r: abs(r.price_change_60s), default=None)
+    n_alerts = sum(len(r.alerts) for r in results)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Mercati monitorati", len(results))
+    c2.metric("Alert in questo tick", n_alerts)
+    if top_mover:
+        c3.metric(
+            "Top mover (60s)",
+            f"{top_mover.price_change_60s*100:+.1f} pt",
+            help=top_mover.question,
+        )
+    avg_vol = [r.volatility for r in results if r.volatility is not None]
+    c4.metric("Volatilità media", f"{(sum(avg_vol)/len(avg_vol)*100):.2f}%" if avg_vol else "—")
+
+
+# --------------------------------------------------------------------------- #
+# Tabella principale
+# --------------------------------------------------------------------------- #
+def build_dataframe(results: list[MarketAnalysis]) -> pd.DataFrame:
+    rows = []
+    for r in results:
+        rows.append({
+            "Mercato": r.question,
+            "Prezzo": r.price,
+            "Δ 1 tick": r.price_change_1,
+            "Δ 60s": r.price_change_60s,
+            "Δ sessione": r.price_change_session,
+            "Momentum/s": r.momentum,
+            "Volatilità": r.volatility,
+            "Spread": r.spread,
+            "Volume": r.volume,
+            "🔔": len(r.alerts),
+        })
+    return pd.DataFrame(rows)
+
+
+if results:
+    df = build_dataframe(results)
+    st.dataframe(
+        df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Prezzo": st.column_config.ProgressColumn(
+                "Probabilità", min_value=0.0, max_value=1.0, format="%.0f%%"),
+            "Δ 1 tick": st.column_config.NumberColumn(format="%.3f"),
+            "Δ 60s": st.column_config.NumberColumn(format="%.3f"),
+            "Δ sessione": st.column_config.NumberColumn(format="%.3f"),
+            "Momentum/s": st.column_config.NumberColumn(format="%.4f"),
+            "Volatilità": st.column_config.NumberColumn(format="%.3f"),
+            "Spread": st.column_config.NumberColumn(format="%.3f"),
+            "Volume": st.column_config.NumberColumn(format="$%.0f"),
+        },
     )
 
-    # Convert years from string to integers
-    gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
-
-    return gdp_df
-
-gdp_df = get_gdp_data()
-
-# -----------------------------------------------------------------------------
-# Draw the actual page
-
-# Set the title that appears at the top of the page.
-'''
-# :earth_americas: GDP dashboard
-
-Browse GDP data from the [World Bank Open Data](https://data.worldbank.org/) website. As you'll
-notice, the data only goes to 2022 right now, and datapoints for certain years are often missing.
-But it's otherwise a great (and did I mention _free_?) source of data.
-'''
-
-# Add some spacing
-''
-''
-
-min_value = gdp_df['Year'].min()
-max_value = gdp_df['Year'].max()
-
-from_year, to_year = st.slider(
-    'Which years are you interested in?',
-    min_value=min_value,
-    max_value=max_value,
-    value=[min_value, max_value])
-
-countries = gdp_df['Country Code'].unique()
-
-if not len(countries):
-    st.warning("Select at least one country")
-
-selected_countries = st.multiselect(
-    'Which countries would you like to view?',
-    countries,
-    ['DEU', 'FRA', 'GBR', 'BRA', 'MEX', 'JPN'])
-
-''
-''
-''
-
-# Filter the data
-filtered_gdp_df = gdp_df[
-    (gdp_df['Country Code'].isin(selected_countries))
-    & (gdp_df['Year'] <= to_year)
-    & (from_year <= gdp_df['Year'])
-]
-
-st.header('GDP over time', divider='gray')
-
-''
-
-st.line_chart(
-    filtered_gdp_df,
-    x='Year',
-    y='GDP',
-    color='Country Code',
-)
-
-''
-''
+    # Dettaglio con grafico storico del prezzo.
+    st.subheader("📈 Andamento prezzo")
+    options = {r.question: r.market_id for r in results}
+    chosen = st.selectbox("Seleziona un mercato", list(options.keys()))
+    mid = options[chosen]
+    series = st.session_state.price_series.get(mid, [])
+    if len(series) >= 2:
+        chart_df = pd.DataFrame(series, columns=["ts", "Probabilità"])
+        chart_df["Tempo"] = pd.to_datetime(chart_df["ts"], unit="s")
+        st.line_chart(chart_df.set_index("Tempo")["Probabilità"])
+    else:
+        st.info("Raccolta dati in corso… il grafico apparirà dopo qualche tick.")
+elif running:
+    st.info("Recupero dei mercati in corso…")
+else:
+    st.warning("Monitoraggio in pausa. Riattivalo dalla sidebar.")
 
 
-first_year = gdp_df[gdp_df['Year'] == from_year]
-last_year = gdp_df[gdp_df['Year'] == to_year]
+# --------------------------------------------------------------------------- #
+# Feed alert
+# --------------------------------------------------------------------------- #
+st.subheader("🔔 Feed alert")
+feed = st.session_state.alert_feed
+if not feed:
+    st.caption("Nessun alert finora.")
+else:
+    for al in feed[:30]:
+        ts = datetime.fromtimestamp(al.ts).strftime("%H:%M:%S")
+        icon = {"critical": "🔴", "warning": "🟡", "info": "🔵"}.get(al.severity, "⚪")
+        q = (al.question[:60] + "…") if len(al.question) > 61 else al.question
+        st.write(f"{icon} `{ts}` **{q}** — {al.message}")
 
-st.header(f'GDP in {to_year}', divider='gray')
 
-''
-
-cols = st.columns(4)
-
-for i, country in enumerate(selected_countries):
-    col = cols[i % len(cols)]
-
-    with col:
-        first_gdp = first_year[first_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-        last_gdp = last_year[last_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-
-        if math.isnan(first_gdp):
-            growth = 'n/a'
-            delta_color = 'off'
-        else:
-            growth = f'{last_gdp / first_gdp:,.2f}x'
-            delta_color = 'normal'
-
-        st.metric(
-            label=f'{country} GDP',
-            value=f'{last_gdp:,.0f}B',
-            delta=growth,
-            delta_color=delta_color
-        )
+# --------------------------------------------------------------------------- #
+# Auto-refresh: ricarica la pagina dopo `refresh_s` secondi
+# --------------------------------------------------------------------------- #
+if running:
+    time.sleep(refresh_s)
+    st.rerun()
